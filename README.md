@@ -34,6 +34,7 @@
   - [🖥️ 管理页功能预览](#️-管理页功能预览)
   - [开发与验证](#开发与验证)
   - [📜 更新日志](#-更新日志)
+    - [v3.22（2026-12-12）](#v3222026-12-12)
     - [v3.21（2026-09-28）](#v3212026-09-28)
     - [v3.20-fork](#v320-fork)
     - [v3.20](#v320)
@@ -53,7 +54,7 @@ AstrBot 表情包管理插件，支持自动发送表情、内置 Dashboard 图�
 
 这是基于 [anka-afk/astrbot_plugin_meme_manager](https://github.com/anka-afk/astrbot_plugin_meme_manager) v3.20 的个人维护 fork，仓库地址：[https://github.com/Sisyphbaous-DT-Project/astrbot_plugin_meme_manager](https://github.com/Sisyphbaous-DT-Project/astrbot_plugin_meme_manager)。
 
-当前版本为 **v3.21**，默认分支为 `custom`。本 fork 增强了 **emotion_llm（情绪模型表情判断）**，并把图库管理迁入 AstrBot Dashboard，目前**不计划合并回上游**。
+当前版本为 **v3.22**，默认分支为 `custom`。本 fork 增强了 **emotion_llm（情绪模型表情判断）**，并把图库管理迁入 AstrBot Dashboard，目前**不计划合并回上游**。
 
 ## 📢 通知
 
@@ -289,9 +290,16 @@ ASTRBOT_SOURCE_DIR=/path/to/AstrBot python -B -m pytest -q -p no:cacheprovider t
 python -B tests/check_frontend_round2.py
 ```
 
+v3.22 本地验证：在 AstrBot v4.30.0 与 v4.30.4 上各运行 66 个 pytest 用例并通过，覆盖纯表情响应经过运行时输出转换后进入装饰补图的完整链路。
+
 v3.21 本地验证：66 个 pytest 用例、8 组仓库内浏览器回归通过；另复跑了 9 组原有本机浏览器断言。真实操作系统剪贴板、真实图床服务和 QQ/模型端到端未验证；合成粘贴事件不等同于真实系统剪贴板。
 
 ## 📜 更新日志
+
+### v3.22（2026-12-12）
+
+- `fix`: 修复 AstrBot 4.30.x 纯表情回复的空文本占位在运行时输出转换中被过滤、导致图片未进入发送流程的问题
+- `test`: 新增纯表情响应经过 4.30 输出转换后仍能进入装饰补图的回归测试
 
 ### v3.21（2026-09-28）
 

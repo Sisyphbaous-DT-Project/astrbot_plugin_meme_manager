@@ -8,6 +8,7 @@ import types
 
 import pytest
 
+from astrbot.core.agent_output_content import chain_from_content, content_from_chain
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
 
@@ -95,8 +96,8 @@ def make_response(text):
 # ---------- resp：Anthropic 纯表情修复 ----------
 
 @pytest.mark.asyncio
-async def test_pure_emoji_reply_gets_empty_plain_chain():
-    """f2821ef 修复：正文清空后 result_chain 为空时补空 Plain，让流程走完。"""
+async def test_pure_emoji_reply_survives_runtime_roundtrip(happy_dir):
+    """纯表情占位穿过 4.30 输出转换后，装饰阶段仍能补入图片。"""
     sender = make_sender()
     event = FakeEvent()
     response = make_response("&&happy&&")
@@ -104,8 +105,19 @@ async def test_pure_emoji_reply_gets_empty_plain_chain():
 
     assert sender.found_emotions == ["happy"]
     assert response.completion_text == ""
-    assert response.result_chain is not None  # 修复生效：补了空 Plain 链
+    assert response.result_chain is not None
     assert event.get_extra("meme_manager_empty_meme_reply") is True
+
+    portable = content_from_chain(response.result_chain)
+    restored = chain_from_content(portable)
+    assert len(restored.chain) == 1
+
+    event._result = types.SimpleNamespace(
+        result_content_type=ResultContentType.LLM_RESULT,
+        chain=restored.chain,
+    )
+    await sender.on_decorating_result(event)
+    assert any(not isinstance(component, Plain) for component in event._result.chain)
 
 
 @pytest.mark.asyncio

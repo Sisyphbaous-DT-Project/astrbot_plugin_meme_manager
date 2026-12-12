@@ -74,7 +74,7 @@ class SenderScopedSessionFilter(SessionFilter):
 
 
 @register(
-    "meme_manager", "anka", "表情包管理器 - 自动发送与内置面板图库管理", "3.21"
+    "meme_manager", "anka", "表情包管理器 - 自动发送与内置面板图库管理", "3.22"
 )
 class MemeSender(Star):
     def __init__(self, context: Context, config: dict = None):
@@ -1182,11 +1182,10 @@ class MemeSender(Star):
             f"[meme_manager] 清理后的最终文本内容长度: {len(response.completion_text)}"
         )
 
-        # 兼容 Anthropic 等仅返回纯文本的接口：纯表情回复的正文被清空后，
-        # 核心会因为 result_chain 为空而不再输出消息，导致无法进入装饰阶段补图。
-        # 参照 OpenAI 适配器的结构补一条仅含空 Plain 的消息链，让回复走完正常发送流程。
+        # 纯表情回复需要占位组件才能进入装饰阶段；4.30 的输出转换会丢弃空文本，
+        # 单个空格可以穿过转换，随后会在 on_decorating_result 中被清理并替换为图片。
         if self.found_emotions and not response.completion_text and not response.result_chain:
-            response.result_chain = MessageChain().message("")
+            response.result_chain = MessageChain().message(" ")
 
         # 标记是否为“纯表情回复”，供后续流程判断
         event.set_extra(
