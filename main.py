@@ -41,6 +41,7 @@ from .backend.models import (
 from .config import DEFAULT_CATEGORY_DESCRIPTIONS, MEMES_DATA_PATH, MEMES_DIR
 from .image_host.img_sync import ImageSync
 from .init import init_plugin
+from . import output_identity
 from .utils import (
     dict_to_string,
     get_default_meme_categories,
@@ -74,7 +75,7 @@ class SenderScopedSessionFilter(SessionFilter):
 
 
 @register(
-    "meme_manager", "anka", "表情包管理器 - 自动发送与内置面板图库管理", "3.22"
+    "meme_manager", "anka", "表情包管理器 - 自动发送与内置面板图库管理", "3.23"
 )
 class MemeSender(Star):
     def __init__(self, context: Context, config: dict = None):
@@ -144,8 +145,7 @@ class MemeSender(Star):
         # 注册 Dashboard 插件页 API（无独立端口与二次登录）
         register_dashboard_apis(self)
 
-        # 初始化表情状态
-        self.found_emotions = []  # 存储找到的表情
+        # 待发表情保存在各自事件的 extra 中，避免并发请求互相覆盖。
         self.upload_states = {}  # 存储上传状态：{user_session: {"category": str, "expire_time": float}}
         self.pending_images = {}  # 存储待发送的图片
 
@@ -198,6 +198,7 @@ class MemeSender(Star):
         personas = self.context.provider_manager.personas
         self.persona_backup = copy.deepcopy(personas)
         self._reload_personas()
+        self._meme_output_patches = output_identity.install(self)
 
     @filter.command_group("表情管理")
     def meme_manager(self):
@@ -944,16 +945,33 @@ class MemeSender(Star):
 
         return contexts, task_prompt
 
+    def _take_output_meme_batches(self, event, kind, output_id):
+        if kind is not None:
+            pending = event.get_extra("meme_manager_outputs") or {}
+            if kind == "turn.finished":
+                event.set_extra("meme_manager_outputs", None)
+                return list(pending.values())
+            if kind != "message.completed" or output_id is None:
+                return []
+            batch = pending.pop(output_id, None)
+            return [batch] if batch else []
+        found = list(event.get_extra("meme_manager_emotions") or [])
+        empty = bool(event.get_extra("meme_manager_empty_meme_reply"))
+        event.set_extra("meme_manager_emotions", [])
+        event.set_extra("meme_manager_empty_meme_reply", False)
+        return [(found, empty)] if found else []
+
     @filter.on_llm_response(priority=99999)
     async def resp(self, event: AstrMessageEvent, response: LLMResponse):
         """处理 LLM 响应，识别表情"""
 
-        if not response or not response.completion_text:
+        if getattr(self, "_meme_closed", False) or not response or not response.completion_text:
             return
+        identity = output_identity.response_identity(self, event, response)
 
         text = response.completion_text
 
-        self.found_emotions = []  # 重置表情列表
+        found_emotions = []  # 重置表情列表
         valid_emoticons = set(self.category_mapping.keys())  # 预加载合法表情集合
         has_explicit_meme_markup = False  # 标记主模型是否明确输出了表情包标记
 
@@ -982,7 +1000,7 @@ class MemeSender(Star):
         for original, emotion in temp_replacements:
             clean_text = clean_text.replace(original, "", 1)  # 每次替换第一个匹配项
             if emotion:
-                self.found_emotions.append(emotion)
+                found_emotions.append(emotion)
 
         # 第二阶段：替代标记处理（如[emotion]、(emotion)等）
         if self.config.get("enable_alternative_markup", True):
@@ -1009,7 +1027,7 @@ class MemeSender(Star):
 
             for original, emotion in bracket_replacements:
                 clean_text = clean_text.replace(original, "", 1)
-                self.found_emotions.append(emotion)
+                found_emotions.append(emotion)
 
             # 处理(emotion)格式
             paren_pattern = r"\(([^()]+)\)"
@@ -1037,7 +1055,7 @@ class MemeSender(Star):
 
             for original, emotion in paren_replacements:
                 clean_text = clean_text.replace(original, "", 1)
-                self.found_emotions.append(emotion)
+                found_emotions.append(emotion)
 
         # 第三阶段：处理重复表情模式（如angryangryangry）
         repeated_emotions = []
@@ -1062,7 +1080,7 @@ class MemeSender(Star):
                             continue
                         original = match.group(0)
                         clean_text = clean_text.replace(original, "", 1)
-                        self.found_emotions.append(emotion)
+                        found_emotions.append(emotion)
                         repeated_emotions.append(emotion)
                 else:
                     # 普通表情词需要重复至少3次才识别
@@ -1079,7 +1097,7 @@ class MemeSender(Star):
                                 continue
                             original = match.group(0)
                             clean_text = clean_text.replace(original, "", 1)
-                            self.found_emotions.append(emotion)
+                            found_emotions.append(emotion)
                             repeated_emotions.append(emotion)
 
         logger.debug(f"[meme_manager] 重复检测阶段找到的表情: {repeated_emotions}")
@@ -1104,7 +1122,7 @@ class MemeSender(Star):
                         word, clean_text, position, valid_emoticons
                     ):
                         # 添加到表情列表
-                        self.found_emotions.append(word)
+                        found_emotions.append(word)
                         loose_emotions.append(word)
                         # 替换文本中的表情词
                         clean_text = (
@@ -1153,27 +1171,29 @@ class MemeSender(Star):
                                 if isinstance(emotions, list):
                                     for emo in emotions:
                                         if isinstance(emo, str) and emo in valid_emoticons:
-                                            self.found_emotions.append(emo)
+                                            found_emotions.append(emo)
                                 elif (
                                     isinstance(emotions, str)
                                     and emotions in valid_emoticons
                                 ):
-                                    self.found_emotions.append(emotions)
+                                    found_emotions.append(emotions)
                 except Exception as e:
                     logger.error(f"[meme_manager] 情感模型调用失败: {e}")
 
         # 去重并应用数量限制
         seen = set()
         filtered_emotions = []
-        for emo in self.found_emotions:
+        for emo in found_emotions:
             if emo not in seen:
                 seen.add(emo)
                 filtered_emotions.append(emo)
             if len(filtered_emotions) >= self.max_emotions_per_message:
                 break
 
-        self.found_emotions = filtered_emotions
-        logger.info(f"[meme_manager] 去重后的最终表情列表: {self.found_emotions}")
+        if getattr(self, "_meme_closed", False) or getattr(event, "is_stopped", lambda: False)():
+            return
+        found_emotions = filtered_emotions
+        logger.info(f"[meme_manager] 去重后的最终表情列表: {found_emotions}")
 
         # 防御性清理残留符号
         clean_text = re.sub(r"&&+", "", clean_text)  # 清除未成对的&&符号
@@ -1184,14 +1204,19 @@ class MemeSender(Star):
 
         # 纯表情回复需要占位组件才能进入装饰阶段；4.30 的输出转换会丢弃空文本，
         # 单个空格可以穿过转换，随后会在 on_decorating_result 中被清理并替换为图片。
-        if self.found_emotions and not response.completion_text and not response.result_chain:
+        if found_emotions and not response.completion_text and not response.result_chain:
             response.result_chain = MessageChain().message(" ")
 
-        # 标记是否为“纯表情回复”，供后续流程判断
-        event.set_extra(
-            "meme_manager_empty_meme_reply",
-            bool(self.found_emotions) and not response.completion_text,
-        )
+        empty_meme_reply = bool(found_emotions) and not response.completion_text
+        if identity is None:
+            event.set_extra("meme_manager_emotions", found_emotions)
+            event.set_extra("meme_manager_empty_meme_reply", empty_meme_reply)
+        elif found_emotions:
+            pending = event.get_extra("meme_manager_outputs") or {}
+            pending[identity] = (found_emotions, empty_meme_reply)
+            while len(pending) > 32:
+                del pending[next(iter(pending))]
+            event.set_extra("meme_manager_outputs", pending)
 
     def _is_likely_emotion_markup(self, markup, text, position):
         """判断一个标记是否可能是表情而非普通文本的一部分"""
@@ -1283,6 +1308,7 @@ class MemeSender(Star):
         if image_path.lower().endswith(".gif"):
             return image_path
 
+        temp_filename = None
         try:
             with PILImage.open(image_path) as img:
                 # 检查是否已经是 GIF (虽然后缀不是 .gif，但内容可能是)
@@ -1292,13 +1318,6 @@ class MemeSender(Star):
                 # 多帧动图（动画 WEBP/PNG 等）保留原文件，不压成第一帧
                 if getattr(img, "is_animated", False):
                     return image_path
-
-                # 创建临时文件
-                temp_dir = tempfile.gettempdir()
-                temp_filename = os.path.join(
-                    temp_dir,
-                    f"meme_{int(time.time())}_{random.randint(1000, 9999)}.gif",
-                )
 
                 # 转换为 RGB (如果是 RGBA 需要处理透明度)
                 if img.mode in ("RGBA", "LA") or (
@@ -1313,20 +1332,28 @@ class MemeSender(Star):
                 else:
                     img = img.convert("RGB")
 
-                # 保存为 GIF
-                img.save(temp_filename, "GIF")
+                with tempfile.NamedTemporaryFile(prefix="meme_", suffix=".gif", delete=False) as file:
+                    temp_filename = file.name
+                    img.save(file, "GIF")
                 logger.debug(f"[meme_manager] 已将静态图转换为 GIF: {temp_filename}")
                 return temp_filename
         except Exception as e:
+            if temp_filename is not None:
+                MemeSender._cleanup_meme_files([temp_filename])
             logger.error(f"[meme_manager] 转换图片为 GIF 失败: {e}")
             return image_path
 
     async def _send_memes_streaming(
-        self, event: AstrMessageEvent, force_send: bool = False
+        self, event: AstrMessageEvent, force_send: bool = False, *, found_emotions=None, sent_emotions=None,
     ):
-        """流式传输兼容模式：在流式消息发送完成后，主动发送表情图片作为独立消息。"""
-        if not self.found_emotions:
+        """流式完成后发送已认领的表情。"""
+        if found_emotions is None:
+            batches = self._take_output_meme_batches(event, None, None)
+            found_emotions = batches[0][0] if batches else []
+        if not found_emotions:
             return
+        if sent_emotions is None:
+            sent_emotions = set()
 
         try:
             if not force_send:
@@ -1338,8 +1365,12 @@ class MemeSender(Star):
                     "[meme_manager] 流式模式下检测到纯表情回复，跳过表情出现概率判断"
                 )
 
-            for emotion in self.found_emotions:
-                if not emotion:
+            for emotion in found_emotions:
+                if getattr(self, "_meme_closed", False) or getattr(event, "is_stopped", lambda: False)():
+                    break
+                if len(sent_emotions) >= self.max_emotions_per_message:
+                    break
+                if not emotion or emotion in sent_emotions:
                     continue
 
                 emotion_path = os.path.join(MEMES_DIR, emotion)
@@ -1364,6 +1395,7 @@ class MemeSender(Star):
                             event.unified_msg_origin,
                             MessageChain([Image.fromFileSystem(final_meme_file)]),
                         )
+                    sent_emotions.add(emotion)
                 except Exception as e:
                     logger.error(f"[meme_manager] 流式模式发送表情失败: {e}")
                 finally:
@@ -1376,8 +1408,6 @@ class MemeSender(Star):
         except Exception as e:
             logger.error(f"[meme_manager] 流式模式处理表情失败: {e}")
             logger.error(traceback.format_exc())
-        finally:
-            self.found_emotions = []
 
     @filter.on_decorating_result(priority=99999)
     async def on_decorating_result(self, event: AstrMessageEvent):
@@ -1385,30 +1415,32 @@ class MemeSender(Star):
         logger.debug("[meme_manager] on_decorating_result 开始处理")
 
         result = event.get_result()
-        if not result:
+        if not result or getattr(self, "_meme_closed", False):
             return
+        pending_delivery = event.get_extra("meme_manager_delivery")
+        if pending_delivery is not None and pending_delivery[0] is not result:
+            event.set_extra("meme_manager_delivery", None)
+            self._cleanup_meme_files(pending_delivery[2])
+        kind, identity = output_identity.presentation_identity(self, event)
+        if result.result_content_type == ResultContentType.STREAMING_FINISH and event.get_extra("meme_manager_outputs"):
+            kind = "turn.finished"
+        batches = self._take_output_meme_batches(event, kind, identity)
 
-        # 流式传输兼容处理
         if result.result_content_type == ResultContentType.STREAMING_FINISH:
             if self.streaming_compatibility:
-                empty_meme_reply = event.get_extra("meme_manager_empty_meme_reply")
-
-                if empty_meme_reply and not self.send_meme_when_empty:
-                    logger.debug(
-                        "[meme_manager] 流式模式下检测到纯表情回复，但配置禁止发送"
+                sent_emotions = set()
+                for emotions, empty in batches:
+                    if empty and not self.send_meme_when_empty:
+                        continue
+                    await self._send_memes_streaming(
+                        event, force_send=empty and self.always_send_meme_when_empty,
+                        found_emotions=emotions, sent_emotions=sent_emotions,
                     )
-                    self.found_emotions = []
-                    return
-
-                force_send = (
-                    empty_meme_reply
-                    and self.send_meme_when_empty
-                    and self.always_send_meme_when_empty
-                )
-
-                await self._send_memes_streaming(event, force_send=force_send)
             return
 
+        found_emotions = list(dict.fromkeys(emo for emotions, _ in batches for emo in emotions))[
+            :self.max_emotions_per_message
+        ]
         try:
             # 第一步：获取并清理原始消息链中的文本
             original_chain = result.chain
@@ -1456,7 +1488,7 @@ class MemeSender(Star):
                             cleaned_components.append(component)
 
             # 第二步：添加表情图片（如果有找到的表情）
-            if self.found_emotions:
+            if found_emotions:
                 is_empty_meme_reply = not cleaned_components
 
                 if is_empty_meme_reply and not self.send_meme_when_empty:
@@ -1484,7 +1516,7 @@ class MemeSender(Star):
                         # 创建表情图片列表
                         emotion_images = []
                         temp_files = []  # 记录临时文件路径
-                        for emotion in self.found_emotions:
+                        for emotion in found_emotions:
                             if not emotion:
                                 continue
 
@@ -1507,21 +1539,15 @@ class MemeSender(Star):
                                 final_meme_file = self._convert_to_gif(meme_file)
                                 if final_meme_file != meme_file:
                                     temp_files.append(final_meme_file)
+                                    track = getattr(event, "track_temporary_local_file", None)
+                                    if callable(track):
+                                        track(final_meme_file)
                                 emotion_images.append(Image.fromFileSystem(final_meme_file))
                             except Exception as e:
                                 logger.error(f"添加表情图片失败: {e}")
 
                         if emotion_images:
-                            # 记录临时文件到 event extra
-                            if temp_files:
-                                existing_temp_files = (
-                                    event.get_extra("meme_manager_temp_files") or []
-                                )
-                                event.set_extra(
-                                    "meme_manager_temp_files",
-                                    existing_temp_files + temp_files,
-                                )
-
+                            pending_images = []
                             use_mixed_message = False
                             if self.enable_mixed_message:
                                 use_mixed_message = (
@@ -1532,30 +1558,28 @@ class MemeSender(Star):
                                 if self.send_meme_when_empty:
                                     logger.debug("[meme_manager] 检测到纯表情回复，直接发送图片消息链")
                                     cleaned_components = emotion_images
-                                    event.set_extra("meme_manager_pending_images", None)
                                 else:
                                     logger.debug("[meme_manager] 检测到纯表情回复，但配置禁止空回复发送表情包")
-                                    event.set_extra("meme_manager_pending_images", None)
-                                    for temp_file in temp_files:
-                                        try:
-                                            if os.path.exists(temp_file):
-                                                os.remove(temp_file)
-                                                logger.debug(f"[meme_manager] 已清理未发送的临时文件: {temp_file}")
-                                        except Exception as e:
-                                            logger.error(f"[meme_manager] 清理未发送的临时文件失败: {e}")
-                                    event.set_extra("meme_manager_temp_files", None)
+                                    self._cleanup_meme_files(temp_files)
+                                    temp_files = []
 
                             elif use_mixed_message:
                                 cleaned_components = self._merge_components_with_images(
                                     cleaned_components, emotion_images
                                 )
                             else:
-                                event.set_extra(
-                                    "meme_manager_pending_images", emotion_images
-                                )
+                                pending_images = emotion_images
+                            if pending_images or temp_files:
+                                previous = event.get_extra("meme_manager_delivery")
+                                if previous is not None and previous[0] is result:
+                                    pending_images = previous[1] + pending_images
+                                    temp_files = previous[2] + temp_files
+                                event.set_extra("meme_manager_delivery", (result, pending_images, temp_files))
+                        else:
+                            self._cleanup_meme_files(temp_files)
 
                 # 清空已处理的表情列表
-                self.found_emotions = []
+                found_emotions = []
 
             # 第三步：更新消息链
             if cleaned_components:
@@ -1588,38 +1612,42 @@ class MemeSender(Star):
         except Exception as e:
             logger.error(f"处理消息装饰失败: {str(e)}")
             logger.error(traceback.format_exc())
+        finally:
+            event.set_extra("meme_manager_emotions", [])
 
     @filter.after_message_sent()
     async def after_message_sent(self, event: AstrMessageEvent):
         """消息发送后处理。用于发送未混合的表情图片。"""
-        pending_images = event.get_extra("meme_manager_pending_images")
-
+        delivery = event.get_extra("meme_manager_delivery")
+        if delivery is None or delivery[0] is not event.get_result():
+            return
+        event.set_extra("meme_manager_delivery", None)
+        _, pending_images, temp_files = delivery
         try:
-            if pending_images:
-                for image in pending_images:
-                    if event.get_platform_name() == "gewechat":
-                        await event.send(MessageChain([image]))
-                    else:
-                        await self.context.send_message(
-                            event.unified_msg_origin, MessageChain([image])
-                        )
+            for image in pending_images:
+                if getattr(self, "_meme_closed", False) or getattr(event, "is_stopped", lambda: False)():
+                    break
+                if event.get_platform_name() == "gewechat":
+                    await event.send(MessageChain([image]))
+                else:
+                    await self.context.send_message(
+                        event.unified_msg_origin, MessageChain([image])
+                    )
         except Exception as e:
             logger.error(f"发送表情图片失败: {str(e)}")
             logger.error(traceback.format_exc())
         finally:
-            event.set_extra("meme_manager_pending_images", None)
+            self._cleanup_meme_files(temp_files)
 
-            # 清理临时文件
-            temp_files = event.get_extra("meme_manager_temp_files")
-            if temp_files:
-                for temp_file in temp_files:
-                    try:
-                        if os.path.exists(temp_file):
-                            os.remove(temp_file)
-                            logger.debug(f"[meme_manager] 已清理临时文件: {temp_file}")
-                    except Exception as e:
-                        logger.error(f"[meme_manager] 清理临时文件失败: {e}")
-                event.set_extra("meme_manager_temp_files", None)
+    @staticmethod
+    def _cleanup_meme_files(temp_files):
+        for temp_file in temp_files:
+            try:
+                os.remove(temp_file)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                logger.error(f"[meme_manager] 清理临时文件失败: {exc}")
 
     @meme_manager.command("同步状态")
     async def check_sync_status(self, event: AstrMessageEvent, detail: str = None):
@@ -2034,6 +2062,8 @@ class MemeSender(Star):
 
     async def terminate(self):
         """清理资源"""
+        self._meme_closed = True
+        output_identity.restore(getattr(self, "_meme_output_patches", ()))
         # 取消进行中的图床同步后台任务：先停子进程让 join 返回，再取消并等待收尾
         if self.img_sync:
             self.img_sync.stop_sync()

@@ -41,7 +41,7 @@ def test_animated_gif_bytes_preserved(fresh_category, make_image, memes_dir):
         assert f.read() == content  # 原始字节逐字节一致
 
 
-def test_convert_to_gif_skips_animated(fresh_category, make_image, memes_dir):
+def test_convert_to_gif_skips_animated_and_allocates_unique_files(fresh_category, make_image, memes_dir, monkeypatch):
     from astrbot_plugin_meme_manager.main import MemeSender
 
     path = os.path.join(memes_dir, fresh_category)
@@ -57,11 +57,15 @@ def test_convert_to_gif_skips_animated(fresh_category, make_image, memes_dir):
     static = os.path.join(path, "s.png")
     with open(static, "wb") as f:
         f.write(make_image("PNG"))
-    converted = MemeSender._convert_to_gif(fake, static)
-    assert converted != static
-    assert converted.endswith(".gif")
-    if os.path.exists(converted):
-        os.remove(converted)
+    monkeypatch.setattr("time.time", lambda: 1000)
+    monkeypatch.setattr("random.randint", lambda *_: 1000)
+    converted = [MemeSender._convert_to_gif(fake, static) for _ in range(2)]
+    try:
+        assert len(set(converted)) == 2
+        assert all(name.endswith(".gif") and os.path.isfile(name) for name in converted)
+    finally:
+        for name in set(converted) - {static}:
+            os.remove(name)
 
 
 def test_convert_to_gif_disabled_passthrough(make_image, memes_dir, fresh_category):
